@@ -17,7 +17,9 @@ module Codec.Archive.Zip.Internal.Type
     mkEntrySelector,
     unEntrySelector,
     getEntryName,
+    mkEntrySelectorUnsafe,
     EntrySelectorException (..),
+    Portability (..),
 
     -- * Entry description
     EntryDescription (..),
@@ -36,10 +38,9 @@ import Control.Monad.Catch (MonadThrow (..))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as B
 import Data.Data (Data)
-import Data.Function (on)
+import Data.Function (on, (&))
 import Data.List (intercalate)
 import Data.Map (Map)
-import Data.Maybe (mapMaybe)
 import Data.Ord (comparing)
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -87,6 +88,54 @@ instance Ord EntrySelector where
 instance Show EntrySelector where
   show = show . unEntrySelector
 
+-- | A sum type representing portability constraints.
+data Portability
+  = Portable -- ^ Portable across POSIX and Windows
+  | PosixOnly -- ^ POSIX only, no Windows portability
+  | WindowsOnly -- ^ Windows only, no POSIX portability
+  deriving (Eq, Show)
+
+-- | Check whether a path is valid given the provided portability
+-- requirements.
+isValidPathForPlatform :: Portability -> FilePath -> Bool
+isValidPathForPlatform portability path =
+  (portability == WindowsOnly || Posix.isValid path) &&
+  (portability == PosixOnly || Windows.isValid path)
+
+-- | Creates an 'EntrySelector' from a 'FilePath'. This is a
+-- lower-level form of 'mkEntrySelector' which allows the creation of
+-- non-portable 'EntrySelectors', and thus is unsafe.
+--
+-- If the portability constraint argument is `PosixOnly`, the provided
+-- path is assumed to be a POSIX file path. Similarly, a Windows file
+-- path is expected for `WindowsOnly`. If the argument is `Portable`,
+-- then the path is split according to the default system behavior.
+mkEntrySelectorUnsafe :: MonadThrow m => Portability -> FilePath -> m EntrySelector
+mkEntrySelectorUnsafe portability path =
+  if isValidPathForPlatform portability path
+     && not hasDriveOrRoot
+     && not (FP.hasTrailingPathSeparator path)
+     && (not . T.elem '\\' . getEntryName) selector
+     && ("." `notElem` pieces)
+     && (".." `notElem` pieces)
+     && binLength selector <= 0xffff
+  then pure selector
+  else throwM (InvalidEntrySelector path)
+  where
+    hasDriveOrRoot =
+      Windows.hasDrive path
+      || Posix.isDrive path
+      || any Windows.isPathSeparator (take 1 path)
+    pieces = path & case portability of
+      Portable    -> FP.splitDirectories
+      PosixOnly   -> Posix.splitDirectories
+      WindowsOnly -> Windows.splitDirectories
+    selector = EntrySelector
+      { esName = T.pack (intercalate "/" pieces),
+        esFolded = T.toCaseFold (T.pack (intercalate "\0" pieces))
+      }
+    binLength = B.length . T.encodeUtf8 . getEntryName
+
 -- | Create an 'EntrySelector' from a 'FilePath'. To avoid problems with
 -- distribution of the archive, characters that some operating systems do
 -- not expect in paths are not allowed.
@@ -98,37 +147,13 @@ instance Show EntrySelector where
 --     * it is a relative path, without a drive, such as @c:@, and without
 --       a slash or a backslash at the start, on every platform
 --     * it has no slash at the end
+--     * it contains no backslashes except as separators
 --     * the binary representation of the normalized path should be no longer
 --       than 65535 bytes
 --
 -- This function can throw an 'EntrySelectorException'.
 mkEntrySelector :: MonadThrow m => FilePath -> m EntrySelector
-mkEntrySelector path =
-  let f x =
-        case filter (not . FP.isPathSeparator) x of
-          [] -> Nothing
-          xs -> Just xs
-      giveup = throwM (InvalidEntrySelector path)
-   in case mapMaybe f (FP.splitPath path) of
-        [] -> giveup
-        pieces ->
-          let selector =
-                EntrySelector
-                  { esName = T.pack (intercalate "/" pieces),
-                    esFolded =
-                      T.toCaseFold (T.pack (intercalate "\0" pieces))
-                  }
-              binLength = B.length . T.encodeUtf8 . getEntryName
-              rooted = any Windows.isPathSeparator (take 1 path)
-           in if Posix.isValid path
-                && Windows.isValid path
-                && not (Windows.hasDrive path || rooted)
-                && not (FP.hasTrailingPathSeparator path)
-                && ("." `notElem` pieces)
-                && (".." `notElem` pieces)
-                && binLength selector <= 0xffff
-                then return selector
-                else giveup
+mkEntrySelector = mkEntrySelectorUnsafe Portable
 
 -- | Restore a relative path from 'EntrySelector'. Every 'EntrySelector'
 -- corresponds to a 'FilePath'.
