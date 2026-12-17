@@ -61,6 +61,7 @@ ffffffff = 0xffffffff
 -- of data locally is problematic and even more problematic on CI.
 main :: IO ()
 main = hspec $ do
+  describe "mkEntrySelectorUnsafe" mkEntrySelectorUnsafeSpec
   describe "mkEntrySelector" mkEntrySelectorSpec
   describe "unEntrySelector" unEntrySelectorSpec
   describe "getEntryName" getEntryNameSpec
@@ -243,6 +244,40 @@ instance Show (ZipArchive a) where
 
 ----------------------------------------------------------------------------
 -- Pure operations and periphery
+
+mkEntrySelectorUnsafeSpec :: Spec
+mkEntrySelectorUnsafeSpec = do
+  context "when PosixOnly is specified" $ do
+    let rejects x =
+          mkEntrySelectorUnsafe PosixOnly x
+          `shouldThrow` isEntrySelectorException x
+        accepts x = do
+          s <- mkEntrySelectorUnsafe PosixOnly x
+          getEntryName s `shouldBe` T.pack x
+
+    it "rejects paths containing backslashes" $ do
+      rejects "a\\b\\c"
+      rejects "one/two\\three"
+    it "allows characters forbidden in Windows paths" $ do
+      accepts "foo?"
+      accepts "foo*"
+      accepts "foo:"
+
+  context "when WindowsOnly is specified" $ do
+    let rejects x =
+          mkEntrySelectorUnsafe WindowsOnly x
+          `shouldThrow` isEntrySelectorException x
+        accepts x y = do
+          s <- mkEntrySelectorUnsafe WindowsOnly x
+          getEntryName s `shouldBe` T.pack y
+
+    it "accepts paths with backslash separators" $ do
+      accepts "a\\b\\c" "a/b/c"
+      accepts "one/two\\three" "one/two/three"
+    it "rejects characters forbidden in Windows paths" $ do
+      rejects "foo?"
+      rejects "foo*"
+      rejects "foo:"
 
 mkEntrySelectorSpec :: Spec
 mkEntrySelectorSpec = do
